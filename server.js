@@ -12,8 +12,10 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
-const OWNER_KEY = process.env.OWNER_KEY || 'troque-esta-chave';
-const DB_FILE = path.join(__dirname, 'data', 'db.json');
+const OWNER_KEY = process.env.OWNER_KEY || '';
+if (OWNER_KEY.length < 8) { console.error('Defina OWNER_KEY (8+ caracteres).'); process.exit(1); }
+const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+const DB_FILE = path.join(__dirname, 'data', 'db-v2.json');
 
 const MIN_PLAYERS = parseInt(process.env.MIN_PLAYERS || '2', 10);
 const MAX_PLAYERS = parseInt(process.env.MAX_PLAYERS || '8', 10);
@@ -25,31 +27,26 @@ const GRACE_MS = parseInt(process.env.GRACE_MS || '4000', 10);
 const COUNTDOWN_MS = 5000;
 
 /* ---------- persistência simples em arquivo JSON ---------- */
-function loadDB() {
-  try { return JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
-  catch (e) { return { users: {}, grants: [] }; }
+async function redis(cmd) {
+  const r = await fetch(UP_URL, { method: 'POST', headers: { Authorization: 'Bearer ' + UP_TOKEN }, body: JSON.stringify(cmd) });
+  const j = await r.json(); if (!r.ok || j.error) throw new Error(j.error || r.status); return j.result;
 }
-const db = loadDB();
-let saveTimer = null;
+let db = { users: {}, grants: [], seq: 2 }; // 000001 é reservado ao DONO
+async function loadDB() {
+  if (UP_URL) { const v = await redis(['GET', 'warfront:v2']); if (v) db = JSON.parse(v); return; } // erro aqui derruba o servidor: nunca começa vazio por engano
+  console.warn('SEM BANCO EXTERNO: as contas podem se perder ao reiniciar.');
+  if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+}
+let saveTimer = null, chain = Promise.resolve();
 function saveDB() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
-    fs.writeFileSync(DB_FILE, JSON.stringify(db));
+    const data = JSON.stringify(db);
+    if (UP_URL) chain = chain.then(() => redis(['SET', 'warfront:v2', data])).catch(e => console.error('Falha ao salvar', e.message));
+    else { fs.mkdirSync(path.dirname(DB_FILE), { recursive: true }); fs.writeFileSync(DB_FILE, data); }
   }, 300);
 }
 
-/* ---------- senha (scrypt nativo, sem dependências extras) ---------- */
-function hashPass(pass) {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(pass, salt, 64).toString('hex');
-  return `${salt}:${hash}`;
-}
-function checkPass(pass, stored) {
-  const [salt, hash] = stored.split(':');
-  const test = crypto.scryptSync(pass, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(test, 'hex'));
-}
 function newToken() { return crypto.randomBytes(24).toString('hex'); }
 function newId() { return crypto.randomBytes(6).toString('hex'); }
 
@@ -158,37 +155,114 @@ function playerReady(ws) {
   }
 }
 
-/* ---------- contas / login ---------- */
+/* ---------- contas automáticas ---------- */
+const OWNER_ID = '000001';
+const clients = new Map(); // id -> socket da conta
+const sha = x => crypto.createHash('sha256').update(x).digest('hex');
+function newCode(u) { const c = crypto.randomBytes(8).toString('hex').toUpperCase(); u.code = sha(c); return c; }
+function login(ws, id, code) {
+  const u = db.users[id];
+  if (u.banned) return fail(ws, 'Conta banida pelo DONO.');
+  ws._email = id; clients.set(id, ws); saveDB();
+  send(ws, { t: 'auth_ok', email: id, owner: id === OWNER_ID, code: code && id + '-' + code, token: u.token, save: u.save, savedAt: u.savedAt, now: Date.now() });
+  if (u.gifts.length) send(ws, { t: 'gifts', list: u.gifts });
+  send(ws, livePayload());
+}
+const fail = (ws, msg, silent) => send(ws, { t: 'auth_err', msg, silent });
 function handleAuth(ws, m) {
-  const email = String(m.email || '').trim().toLowerCase();
-  const pass = String(m.pass || '');
-  if (!email || !pass) return send(ws, { t: 'auth_err', msg: 'Preencha e-mail e senha.' });
-  if (m.mode === 'register') {
-    if (db.users[email]) return send(ws, { t: 'auth_err', msg: 'Já existe uma conta com esse e-mail.' });
-    db.users[email] = { pass: hashPass(pass), token: newToken(), save: null, savedAt: 0 };
-    saveDB();
-  } else {
-    const u = db.users[email];
-    if (!u || !checkPass(pass, u.pass)) return send(ws, { t: 'auth_err', msg: 'E-mail ou senha incorretos.' });
+  if (ws._email) return;
+  if (m.mode === 'auto') {
+    const id = String(db.seq++).padStart(6, '0');
+    const u = db.users[id] = { token: newToken(), save: null, savedAt: 0, gifts: [] };
+    return login(ws, id, newCode(u));
   }
-  const u = db.users[email];
-  u.token = newToken(); saveDB();
-  ws._email = email;
-  send(ws, { t: 'auth_ok', email, token: u.token, save: u.save, savedAt: u.savedAt, now: Date.now() });
+  if (Date.now() - (ws._try || 0) < 2000) return fail(ws, 'Aguarde um instante.');
+  ws._try = Date.now();
+  if (m.mode === 'owner') {
+    if (String(m.key) !== OWNER_KEY) return fail(ws, 'Chave de DONO incorreta.');
+    const u = db.users[OWNER_ID] = db.users[OWNER_ID] || { save: null, savedAt: 0, gifts: [] };
+    u.token = newToken(); return login(ws, OWNER_ID, newCode(u));
+  }
+  const [id, code] = String(m.code || '').trim().toUpperCase().split('-');
+  const u = db.users[id];
+  if (!u || u.code !== sha(code || '')) return fail(ws, 'Código de recuperação inválido.');
+  u.token = newToken(); login(ws, id);
 }
 function handleResume(ws, m) {
-  const token = String(m.token || '');
-  const entry = Object.entries(db.users).find(([, u]) => u.token === token);
-  if (!entry) return send(ws, { t: 'auth_err', msg: '', silent: true });
-  const [email, u] = entry;
-  ws._email = email;
-  send(ws, { t: 'auth_ok', email, token: u.token, save: u.save, savedAt: u.savedAt, now: Date.now() });
+  const e = Object.entries(db.users).find(([, u]) => u.token === String(m.token || ''));
+  if (!e) return fail(ws, '', true);
+  login(ws, e[0]);
 }
 function handleSave(ws, m) {
-  if (!ws._email || !db.users[ws._email]) return;
-  db.users[ws._email].save = m.data;
-  db.users[ws._email].savedAt = Date.now();
-  saveDB();
+  const u = db.users[ws._email]; if (!u || !m.data) return;
+  u.save = m.data; u.savedAt = Date.now(); saveDB();
+}
+// DONO envia moedas, diamantes e itens; fica pendente até o jogador receber
+function handleGive(ws, m) {
+  if (ws._email !== OWNER_ID) return;
+  const id = String(m.id || '').padStart(6, '0'), u = db.users[id];
+  if (!u) return send(ws, { t: 'gave', msg: 'ID não encontrado.' });
+  const num = v => Math.max(-1e9, Math.min(1e9, parseInt(v, 10) || 0));
+  u.gifts.push({ n: newId(), c: num(m.c), g: num(m.g), items: (Array.isArray(m.items) ? m.items : []).slice(0, 50).map(String) });
+  saveDB(); if (clients.has(id)) send(clients.get(id), { t: 'gifts', list: u.gifts });
+  send(ws, { t: 'gave', msg: 'Enviado para ' + id });
+}
+function giftOk(ws, m) {
+  const u = db.users[ws._email]; if (!u) return;
+  u.gifts = u.gifts.filter(x => !(m.ns || []).includes(x.n)); saveDB();
+}
+
+/* ---------- avisos, eventos, códigos, jogadores e banimento ---------- */
+const int = (v, max) => Math.max(0, Math.min(max, parseInt(v, 10) || 0));
+const txt = (v, n) => String(v || '').trim().slice(0, n);
+function livePayload() {
+  const ev = db.event && db.event.until > Date.now() ? db.event : null;
+  return { t: 'live', notice: db.notice || null, event: ev, now: Date.now() };
+}
+function broadcastLive() { for (const c of wss.clients) send(c, livePayload()); }
+function ownerCmd(ws, m) {
+  if (ws._email !== OWNER_ID) return;
+  const ok = msg => send(ws, { t: 'gave', msg });
+  if (m.t === 'adm_notice') {
+    const text = txt(m.text, 200);
+    db.notice = text ? { id: newId(), text } : null;
+    saveDB(); broadcastLive(); return ok(text ? 'Aviso publicado' : 'Aviso apagado');
+  }
+  if (m.t === 'adm_event') {
+    const title = txt(m.title, 60), hours = int(m.hours, 720);
+    db.event = title && hours ? { id: newId(), title, mult: Math.max(1, int(m.mult, 5)), c: int(m.c, 1e6), g: int(m.g, 1e5), until: Date.now() + hours * 3600000 } : null;
+    saveDB(); broadcastLive(); return ok(db.event ? 'Evento ligado' : 'Evento desligado');
+  }
+  if (m.t === 'adm_code') {
+    const code = txt(m.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length < 4) return ok('O código precisa de 4 letras ou números');
+    db.codes = db.codes || {};
+    if (db.codes[code]) return ok('Esse código já existe');
+    db.codes[code] = { c: int(m.c, 1e6), g: int(m.g, 1e5), items: (Array.isArray(m.items) ? m.items : []).slice(0, 50).map(String), max: int(m.max, 100000) || 100, used: [] };
+    saveDB(); return ok('Código criado: ' + code);
+  }
+  if (m.t === 'adm_ban') {
+    const id = String(m.id || '').padStart(6, '0'), u = db.users[id];
+    if (!u || id === OWNER_ID) return ok('ID inválido');
+    u.banned = !!m.ban; saveDB();
+    const c = clients.get(id);
+    if (u.banned && c) { send(c, { t: 'banned' }); c._email = null; clients.delete(id); setTimeout(() => c.close(), 500); }
+    ok((u.banned ? 'Banido: ' : 'Desbanido: ') + id);
+  }
+  const list = Object.entries(db.users).map(([id, u]) => ({ id, on: !!clients.get(id) && clients.get(id).readyState === 1, banned: !!u.banned }));
+  list.sort((a, b) => (b.on - a.on) || a.id.localeCompare(b.id));
+  send(ws, { t: 'adm_list', total: list.length, list: list.slice(0, 200) });
+}
+function redeem(ws, m) {
+  const id = ws._email, u = db.users[id]; if (!u) return;
+  const code = txt(m.code, 20).toUpperCase(), k = db.codes && Object.prototype.hasOwnProperty.call(db.codes, code) ? db.codes[code] : null;
+  const no = msg => send(ws, { t: 'gave', msg });
+  if (!k) return no('Código não existe');
+  if (k.used.includes(id)) return no('Você já usou esse código');
+  if (k.used.length >= k.max) return no('Código esgotado');
+  k.used.push(id);
+  u.gifts.push({ n: newId(), c: k.c, g: k.g, items: k.items });
+  saveDB(); send(ws, { t: 'gifts', list: u.gifts });
 }
 
 /* ---------- painel ADM ---------- */
@@ -243,6 +317,10 @@ wss.on('connection', (ws) => {
       case 'auth': handleAuth(ws, m); break;
       case 'resume': handleResume(ws, m); break;
       case 'save': handleSave(ws, m); break;
+      case 'give': handleGive(ws, m); break;
+      case 'giftok': giftOk(ws, m); break;
+      case 'redeem': redeem(ws, m); break;
+      case 'adm_notice': case 'adm_event': case 'adm_code': case 'adm_players': case 'adm_ban': ownerCmd(ws, m); break;
       case 'queue': enqueue(ws, m.name, m.eq); break;
       case 'unqueue': dequeue(ws); break;
       case 'ready': playerReady(ws); break;
@@ -295,4 +373,4 @@ setInterval(() => {
   }
 }, 30000);
 
-server.listen(PORT, () => console.log('WARFRONT server ouvindo na porta ' + PORT));
+loadDB().then(() => server.listen(PORT, () => console.log('WARFRONT server ouvindo na porta ' + PORT))).catch(e => { console.error('Banco indisponível:', e.message); process.exit(1); });
